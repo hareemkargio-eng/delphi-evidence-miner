@@ -1,2 +1,147 @@
-# delphi-evidence-miner
-A source-grounded evidence mining agent for the Delphi competition.
+# Delphi Evidence Miner
+
+A hackathon-ready evidence agent that researches prediction-market questions,
+produces a JSON evidence pack with source links and validated quotes, and
+submits dated evidence to the Delphi Competition API. The dashboards are for
+monitoring; `agent.py` runs the autonomous research-and-submit loop.
+
+The prototype uses DuckDuckGo search results for discovery and Groq for
+evidence classification. The competition mode loads markets and submits
+evidence through the Delphi API.
+
+## Setup on Windows
+
+1. Install Python 3.10 or later.
+2. Open PowerShell in this folder and create a virtual environment:
+
+   ```powershell
+   py -m venv .venv
+   .\.venv\Scripts\Activate.ps1
+   py -m pip install -r requirements.txt
+   ```
+
+3. Copy `.env.example` to `.env`. Add `GROQ_API_KEY` for research and
+   `DELPHI_API_ACCESS_KEY` for Mainnet Evidence API submissions. The legacy
+   `DELPHI_API_KEY` name is accepted for compatibility, but the official name
+   is preferred.
+   The evidence endpoint defaults to `https://delphi.fyi/v1`.
+   Keep `.env` private; it is excluded by `.gitignore`. Set `DELPHI_AGENT_ID`
+   to the registered agent name for leaderboard attribution.
+4. Start the interactive web app:
+
+   ```powershell
+   py -m streamlit run app.py
+   ```
+
+   Choose **Demo preview** to explore the interface with clearly labeled
+   fictional data and no API calls, or **Live research** to search with Groq.
+5. To start the standalone `index.html` frontend:
+
+   ```powershell
+   py web_app.py
+   ```
+
+   Open `http://127.0.0.1:8080`. This local backend serves the page and handles
+   API requests so Delphi and Groq keys are not exposed to browser JavaScript.
+6. Or run a research query from the command line:
+
+   ```powershell
+   py miner.py "Will Bitcoin reach $100,000 by December 2026?"
+   ```
+
+Save the output as a JSON file:
+
+```powershell
+py miner.py "Will Bitcoin reach $100,000 by December 2026?" --output evidence.json
+```
+
+By default, the miner searches once for the question and once for
+counter-evidence. It gathers up to five results per search. Change that with
+`--max-results 1` through `--max-results 10`.
+
+## Autonomous competition run
+
+The Streamlit app and the standalone frontend stay interactive monitoring
+dashboards. `agent.py` is the unattended loop that satisfies the competition's
+"no manual submissions" rule:
+
+```powershell
+py agent.py                 # dry run: prints the markets and evidence it would send
+py agent.py --submit        # researches and sends evidence within the API limits
+```
+
+Options: `--max-submissions 10` (the prize minimum, default), `--max-markets 5`,
+`--market 0x...` (repeatable), `--min-odds`/`--max-odds`, `--results`, and
+`--min-pot` (skip markets with a small remaining judgement pot).
+
+Run it continuously while the competition is open:
+
+```powershell
+py agent.py --submit --watch --interval-minutes 30
+```
+
+Use `--max-cycles N` for a bounded run. Each cycle reloads the API limits and
+re-selects the largest open pots. The agent stops if the account has not
+accepted Delphi's current terms; acceptance must be done by the human in the
+dashboard. It also exits with code 3, and watch mode stops, when
+`dailyCapLeft` is zero or a judged receipt reports
+`zeroPayReason=daily_cap`, so it does not keep spending research tokens.
+Ctrl+C stops watch mode cleanly.
+
+Before submitting, the agent now fetches each source page and checks that the
+exact quote is present in the visible text. A page that loads without the quote
+is dropped, because the judge would mark it unverifiable. Pages that cannot be
+fetched are also dropped unless you pass `--allow-unverified`; their notes
+still repeat the quote. Use `--no-verify` only for debugging. After a batch,
+`--wait-seconds` (default 60) is a shared budget for polling receipts so
+verdicts, bounties, and zero-pay reasons appear in the console. Judged receipts
+are also appended to `receipts.jsonl`, and the queued response in
+`.delphi.db` is replaced with the final one. Each market/fact hash is stored
+in `.delphi.db` before the next cycle, so a restart or later watch cycle skips
+an already-submitted fact even if the note wording changes slightly.
+
+Once `receipts.jsonl` has judged outcomes, the receipt-driven source scorer
+groups them by source host and ranks future results before the Groq analysis.
+Accepted, bounty-paying sources rise; rejected and zero-pay sources fall. A
+domain is only dropped after `--min-source-samples` judgments (default 3), so
+one bad day does not eliminate an otherwise useful source. Use
+`--no-source-scoring` to compare raw search results.
+
+## Competition rules enforced
+
+- A submission is one note plus links/files, **3 items total** (the note counts
+  as one). The agent sends one note and one link per fact.
+- **3 submissions per market**, or **1** while the account is on the Restricted
+  tier. `remainingOnMarket` and `standing.submissionsPerMarket` are treated as
+  authoritative.
+- Duplicate rejections return their slot; they are stored locally with
+  `counts_toward_limit=0` and do not consume the per-market budget.
+- Evidence must be **dated**, include the **exact quote**, and name the source
+  URL. Notes built by the agent and both dashboards do this. Blocked hosts such
+  as X, Reddit, and major paywalls trigger a warning because the judge makes
+  only one basic fetch per URL.
+- Prize eligibility needs **10 judged submissions across at least 3 markets**;
+  the dashboards and `agent.py` print that progress.
+
+## Evidence quality and limits
+
+- Every finding refers to a collected source ID, and its quote must appear in
+  that source's search-result snippet. Before an autonomous submission, the
+  source page is fetched and the quote must also appear in its visible text;
+  failed checks are skipped by default. Invalid citations or invented quotes
+  stop the run instead of being silently accepted.
+- Search snippets may be incomplete, stale, or misleading. The app preserves
+  the original URLs and snippets so reviewers can inspect the source directly.
+- The default Qwen model can accept image inputs, but this prototype currently
+  sends only text search snippets; it does not fetch or analyze images or video.
+- The AI summary is not independently verified. The miner adds a publication
+  date to each note when one is available, and the autonomous loop refuses an
+  undated note; missing dates in search snippets remain possible.
+- Search availability and Groq API/model access require an internet connection.
+- Do not put API keys or private data in a query or a submitted evidence pack.
+
+## Tests
+
+```powershell
+py -m unittest discover -s tests -v
+```

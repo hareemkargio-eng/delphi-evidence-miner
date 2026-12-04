@@ -1,0 +1,15 @@
+{
+	"folders": [
+		{
+			"path": "../../Downloads/jarvis_v2 (1)/jarvis_v2"
+		},
+		{
+			"path": "../scholar ship project"
+		}
+	],
+	"settings": {
+		"chat.agent.maxRequests": 1020,
+		"chat.mcp.assisted.nuget.enabled": true,
+		"chat.mcp.gallery.enabled": true
+	}
+}
