@@ -50,6 +50,7 @@ from miner import (
     analyze_evidence,
     build_evidence_pack,
     build_fact_note,
+    build_search_query,
     collect_evidence,
     groq_api_key,
     host_from_url,
@@ -113,10 +114,11 @@ def market_context(market):
 
 
 def research_queries(market):
-    """Build the main question query plus up to two source-domain queries."""
+    """Build a keyword query plus up to two source-domain queries."""
     question = str(market.get("question") or "").strip()
     if not question:
         return []
+    query = build_search_query(question)
     hosts = []
     for source in market.get("dataSources") or []:
         if not isinstance(source, str):
@@ -125,8 +127,8 @@ def research_queries(market):
         host = host.removeprefix("www.")
         if host and host not in hosts:
             hosts.append(host)
-    return [question] + [
-        f"{question} site:{host}" for host in hosts[:2]
+    return [query] + [
+        build_search_query(f"{query} site:{host}") for host in hosts[:2]
     ]
 
 

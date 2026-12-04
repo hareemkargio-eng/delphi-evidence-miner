@@ -55,9 +55,10 @@ Save the output as a JSON file:
 py miner.py "Will Bitcoin reach $100,000 by December 2026?" --output evidence.json
 ```
 
-By default, the miner searches once for the question and once for
-counter-evidence. It gathers up to five results per search. Change that with
-`--max-results 1` through `--max-results 10`.
+The miner reduces prediction questions to topic keywords, searches those
+keywords and a forecast-focused variant, and retries temporary search/network
+failures with short backoff delays. It gathers up to five results per search.
+Change that with `--max-results 1` through `--max-results 10`.
 
 ## Autonomous competition run
 
@@ -73,6 +74,10 @@ py agent.py --submit        # researches and sends evidence within the API limit
 Options: `--max-submissions 10` (the prize minimum, default), `--max-markets 5`,
 `--market 0x...` (repeatable), `--min-odds`/`--max-odds`, `--results`, and
 `--min-pot` (skip markets with a small remaining judgement pot).
+Market questions are converted to topic keywords before searching; exact
+thresholds and resolution-day phrasing are excluded so searches can find
+forecasts and pre-event context. The agent remains a dry run unless
+`--submit` is explicitly supplied.
 
 Run it continuously while the competition is open:
 

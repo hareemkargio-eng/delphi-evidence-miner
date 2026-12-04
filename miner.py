@@ -4,6 +4,7 @@ import os
 import re
 import ssl
 import sys
+import time
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
@@ -20,6 +21,7 @@ from groq import Groq, GroqError
 
 DEFAULT_MODEL = "qwen/qwen3.8-27b"
 MAX_RESULTS_PER_SEARCH = 5
+SEARCH_RETRY_DELAYS = (2, 3)
 PLACEHOLDER_GROQ_API_KEY = "add_your_groq_api_key_here"
 
 # Hosts that usually block the judge's single HTTP fetch or sit behind a login.
@@ -67,6 +69,79 @@ _DATE_PATTERNS = (
     ),
     re.compile(r"\b(?:19|20)\d{2}\b"),
 )
+_MONTH_NAME = _MONTH
+_SEARCH_STOP_WORDS = frozenset({
+    "a", "an", "and", "are", "at", "be", "by", "did", "do", "does", "for",
+    "from", "in", "is", "it", "least", "less", "more", "of", "on", "or",
+    "over", "the", "than", "to", "under", "up", "will", "with", "would",
+    "reach", "exceed", "above", "below", "beat", "win", "wins", "winning",
+    "percent", "percentage", "release",
+})
+
+
+def build_search_query(query, suffix=None):
+    """Reduce a prediction question to searchable topic keywords."""
+    query = str(query or "").strip()
+    site_filters = re.findall(r"(?:^|\s)(site:\S+)", query, flags=re.IGNORECASE)
+    text = re.sub(r"(?:^|\s)site:\S+", " ", query, flags=re.IGNORECASE)
+    text = re.sub(r"https?://\S+", " ", text)
+    text = re.sub(r"(?i)\b(?:in|on|by)\s+(?:the\s+)?"
+                  rf"{_MONTH_NAME}\.?\s+\d{{1,2}}(?:st|nd|rd|th)?"
+                  r"(?:,?\s+(?:19|20)\d{2})?\s+"
+                  r"(?:release|announcement|report|event)\b", " ", text)
+    text = re.sub(r"(?i)\b(?:at least|at most|no more than|no less than|"
+                  r"more than|less than|greater than|up to)\b", " ", text)
+    text = re.sub(r"(?i)\b(?:19|20)\d{2}-\d{1,2}-\d{1,2}\b", " ", text)
+
+    def remove_prediction_number(match):
+        number = re.search(r"\d+(?:\.\d+)?", match.group())
+        if number and re.fullmatch(r"(?:19|20)\d{2}", number.group()):
+            return number.group()
+        return " "
+
+    text = re.sub(
+        r"(?i)(?<![\w])(?:[<>≤≥]=?\s*)?\d+(?:\.\d+)?"
+        r"(?:\s*(?:%|percent(?:age)?|bps|basis points?))?\+?(?![\w])",
+        remove_prediction_number,
+        text,
+    )
+    text = re.sub(r"(?i)(?<=\w)['’]s\b", "", text)
+
+    keywords = []
+    seen = set()
+    for word in re.findall(r"[^\W_]+", text, flags=re.UNICODE):
+        folded = word.casefold()
+        if (
+            folded in _SEARCH_STOP_WORDS
+            or (
+                folded.isdigit()
+                and not (len(folded) == 4 and folded[:2] in {"19", "20"})
+            )
+            or len(folded) < 2
+            or folded in seen
+        ):
+            continue
+        seen.add(folded)
+        keywords.append(word)
+        if len(keywords) == 8:
+            break
+
+    if not keywords:
+        keywords = [query]
+    if suffix:
+        keywords.append(suffix)
+    return " ".join(keywords + site_filters)
+
+
+def _search_with_retry(query, search_options):
+    for attempt in range(len(SEARCH_RETRY_DELAYS) + 1):
+        try:
+            with DDGS() as search:
+                return search.text(query, **search_options)
+        except (DDGSException, OSError):
+            if attempt == len(SEARCH_RETRY_DELAYS):
+                raise
+            time.sleep(SEARCH_RETRY_DELAYS[attempt])
 
 
 def groq_api_key():
@@ -259,15 +334,17 @@ def collect_evidence(
     sites=None,
     timelimit=None,
 ):
-    """Search the question plus up to two market-listed source domains.
+    """Search topic keywords, a forecast variant, and listed source domains.
 
     Sites should be hostnames such as "bfs.admin.ch"; passing full URLs works
-    too. timelimit is DDGS's d/w/m/y freshness filter and is optional.
+    too. Full prediction questions are reduced to topic keywords before
+    searching. timelimit is DDGS's d/w/m/y freshness filter and is optional.
     """
-    searches = [
-        ("primary", query),
-        ("counter", f"{query} evidence against criticism"),
-    ]
+    primary_query = build_search_query(query)
+    forecast_query = build_search_query(query, suffix="forecast")
+    searches = [("primary", primary_query)]
+    if forecast_query != primary_query:
+        searches.append(("forecast", forecast_query))
     seen_hosts = set()
     for source in sites or []:
         host = str(source or "").strip().casefold()
@@ -277,7 +354,10 @@ def collect_evidence(
         if not host or host in seen_hosts:
             continue
         seen_hosts.add(host)
-        searches.append((f"site:{host}", f"{query} site:{host}"))
+        searches.append((
+            f"site:{host}",
+            build_search_query(f"{query} site:{host}"),
+        ))
         if len(seen_hosts) >= 2:
             break
 
@@ -287,28 +367,27 @@ def collect_evidence(
     if timelimit:
         search_options["timelimit"] = timelimit
 
-    with DDGS() as search:
-        for search_type, search_query in searches:
-            for result in search.text(search_query, **search_options):
-                url = result.get("href")
-                title = result.get("title")
-                snippet = result.get("body")
-                if not all(isinstance(value, str) and value.strip()
-                           for value in (url, title, snippet)):
-                    continue
-                normalized_url = url.strip().rstrip("/").casefold()
-                if normalized_url in seen_urls:
-                    continue
-                seen_urls.add(normalized_url)
-                results.append({
-                    "id": f"S{len(results) + 1}",
-                    "search_type": search_type,
-                    "title": title.strip(),
-                    "url": url.strip(),
-                    "snippet": snippet.strip(),
-                    "date": result.get("date"),
-                    "source": result.get("source"),
-                })
+    for search_type, search_query in searches:
+        for result in _search_with_retry(search_query, search_options):
+            url = result.get("href")
+            title = result.get("title")
+            snippet = result.get("body")
+            if not all(isinstance(value, str) and value.strip()
+                       for value in (url, title, snippet)):
+                continue
+            normalized_url = url.strip().rstrip("/").casefold()
+            if normalized_url in seen_urls:
+                continue
+            seen_urls.add(normalized_url)
+            results.append({
+                "id": f"S{len(results) + 1}",
+                "search_type": search_type,
+                "title": title.strip(),
+                "url": url.strip(),
+                "snippet": snippet.strip(),
+                "date": result.get("date"),
+                "source": result.get("source"),
+            })
 
     return results
 
