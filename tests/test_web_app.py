@@ -48,6 +48,7 @@ class StandaloneFrontendTests(unittest.TestCase):
             payload = json.loads(response.read().decode("utf-8"))
         self.assertTrue(payload["ok"])
         self.assertIn("delphiConfigured", payload)
+        self.assertIn("serperConfigured", payload)
         self.assertNotIn("apiKey", payload)
         self.assertNotIn("DELPHI_API_ACCESS_KEY", payload)
 

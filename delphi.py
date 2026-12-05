@@ -525,6 +525,14 @@ class SubmissionStore:
             ).fetchone()
             return row[0]
 
+    def submitted_market_ids(self):
+        with closing(self._connect()) as connection:
+            rows = connection.execute(
+                "SELECT DISTINCT market_id FROM submissions "
+                "WHERE counts_toward_limit = 1"
+            ).fetchall()
+        return {str(row[0]) for row in rows if row[0]}
+
     def has_duplicate(self, market_id, note):
         fact_key = normalize_fact(note)
         with closing(self._connect()) as connection:

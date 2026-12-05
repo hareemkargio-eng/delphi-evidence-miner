@@ -288,6 +288,16 @@ def select_markets(markets, min_odds=MIN_ODDS, max_odds=MAX_ODDS, min_pot=0):
     return selected
 
 
+def prioritize_unused_markets(markets, used_market_ids):
+    """Keep pot order but try markets with no local submission first."""
+    used = {str(value).casefold() for value in used_market_ids or []}
+    unused, used_markets = [], []
+    for market in markets or []:
+        address = str(market.get("address") or "").casefold()
+        (used_markets if address in used else unused).append(market)
+    return unused + used_markets
+
+
 def candidate_submissions(pack, limit, stance=None):
     """Build dated submissions for one stance only."""
     if limit <= 0 or stance == "unknown":
@@ -350,6 +360,13 @@ def run_once(args):
     if not (os.getenv("DELPHI_API_ACCESS_KEY") or os.getenv("DELPHI_API_KEY")):
         print(
             "Set DELPHI_API_ACCESS_KEY in .env before running the agent.",
+            file=sys.stderr,
+        )
+        return 2
+    if not (os.getenv("SERPER_API_KEY") or "").strip():
+        print(
+            "Set SERPER_API_KEY in .env before running the agent; Serper is "
+            "the primary search engine.",
             file=sys.stderr,
         )
         return 2
@@ -426,8 +443,24 @@ def run_once(args):
         args.max_odds,
         min_pot=int(max(0.0, args.min_pot) * POT_BASE_UNITS),
     )
+    used_market_ids = store.submitted_market_ids()
+    used = {value.casefold() for value in used_market_ids}
+    if args.skip_used_markets:
+        markets = [
+            market
+            for market in markets
+            if str(market.get("address") or "").casefold() not in used
+        ]
+    else:
+        markets = prioritize_unused_markets(markets, used_market_ids)
     if not markets:
-        print("No open evidence markets inside the odds band. Try again later.")
+        if args.skip_used_markets and used_market_ids:
+            print(
+                "Every eligible market already has a local submission; "
+                "wait for new markets or drop --skip-used-markets."
+            )
+        else:
+            print("No open evidence markets inside the odds band. Try again later.")
         return 1
 
     print(
@@ -679,7 +712,19 @@ def run(args):
     return run_once(args)
 
 
+def _configure_console():
+    """Keep Windows cp1252 terminals from crashing on Unicode evidence text."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv=None):
+    _configure_console()
     parser = argparse.ArgumentParser(
         description="Run the Delphi evidence agent without a human in the loop."
     )
@@ -707,6 +752,12 @@ def main(argv=None):
         type=int,
         default=5,
         help="Stop after this many distinct markets (default: 5).",
+    )
+    parser.add_argument(
+        "--skip-used-markets",
+        action="store_true",
+        help="Skip any market with a prior local submission instead of trying "
+        "unused markets first.",
     )
     parser.add_argument(
         "--market",
@@ -799,4 +850,8 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        print("\nStopped.", file=sys.stderr)
+        raise SystemExit(130)

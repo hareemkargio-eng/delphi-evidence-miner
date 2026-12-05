@@ -13,6 +13,7 @@ from agent import (
     evidence_fingerprint,
     market_odds,
     merge_evidence,
+    prioritize_unused_markets,
     receipt_lines,
     research_queries,
     select_markets,
@@ -142,6 +143,19 @@ class CandidateSubmissionTests(unittest.TestCase):
 
 
 class PotAndQueryTests(unittest.TestCase):
+    def test_unused_markets_are_tried_before_previously_submitted_ones(self):
+        first = make_market("0xaaa", odds=0.4)
+        second = make_market("0xbbb", odds=0.4)
+        third = make_market("0xccc", odds=0.4)
+        ordered = prioritize_unused_markets(
+            [first, second, third],
+            {"0xbbb"},
+        )
+        self.assertEqual(
+            [market["address"] for market in ordered],
+            ["0xaaa", "0xccc", "0xbbb"],
+        )
+
     def test_skips_markets_below_the_minimum_pot(self):
         small = make_market("0x" + "1" * 40)
         small["potsRemaining"] = {"judgement": "1000000"}
@@ -315,7 +329,9 @@ class AutoSubmitDefaultTests(unittest.TestCase):
     def test_plain_invocation_submits_without_a_flag(self):
         with patch("agent.run_once", return_value=0) as run_once:
             self.assertEqual(agent.main([]), 0)
-        self.assertTrue(run_once.call_args.args[0].submit)
+        args = run_once.call_args.args[0]
+        self.assertTrue(args.submit)
+        self.assertEqual(args.max_submissions, 10)
 
     def test_dry_run_disables_submission(self):
         with patch("agent.run_once", return_value=0) as run_once:

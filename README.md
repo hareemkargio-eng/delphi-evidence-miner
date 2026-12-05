@@ -5,9 +5,9 @@ produces a JSON evidence pack with source links and validated quotes, and
 submits dated evidence to the Delphi Competition API. The dashboards are for
 monitoring; `agent.py` runs the autonomous research-and-submit loop.
 
-The prototype uses DuckDuckGo search results for discovery and Groq for
-evidence classification. The competition mode loads markets and submits
-evidence through the Delphi API.
+The miner uses Serper for search discovery, with DuckDuckGo only as a
+fallback, and Groq for evidence classification. The competition mode loads
+markets and submits evidence through the Delphi API.
 
 ## Setup on Windows
 
@@ -58,6 +58,12 @@ py miner.py "Will Bitcoin reach $100,000 by December 2026?" --output evidence.js
 The miner reduces prediction questions to topic keywords, searches those
 keywords and a forecast-focused variant, and retries temporary search/network
 failures with short backoff delays. It gathers up to five results per search.
+
+Serper is the primary search engine. Set `SERPER_API_KEY` in `.env`; get a
+free key at [serper.dev](https://serper.dev). Every search prints `Using Serper`.
+If Serper errors or returns no results, the miner falls back to DuckDuckGo.
+If the key is missing, the run stops immediately with a clear message instead
+of waiting on DuckDuckGo timeouts.
 Change that with `--max-results 1` through `--max-results 10`.
 
 ## Autonomous competition run
@@ -72,8 +78,12 @@ py agent.py --dry-run       # preview the markets and evidence without sending
 ```
 
 Options: `--max-submissions 10` (the prize minimum, default), `--max-markets 5`,
-`--market 0x...` (repeatable), `--min-odds`/`--max-odds`, `--results`, and
-`--min-pot` (skip markets with a small remaining judgement pot).
+`--market 0x...` (repeatable), `--min-odds`/`--max-odds`, `--results`,
+`--min-pot` (skip markets with a small remaining judgement pot), and
+`--skip-used-markets`. Markets without a local submission are tried first;
+pass `--skip-used-markets` to exclude used markets entirely. Delphi allows
+three submissions per market, so revisiting a good market after the unused
+ones are exhausted is usually better than leaving slots empty.
 Market questions are converted to topic keywords before searching; exact
 thresholds and resolution-day phrasing are excluded so searches can find
 forecasts and pre-event context. Submission is the default because the

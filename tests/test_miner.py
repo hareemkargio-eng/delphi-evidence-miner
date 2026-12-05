@@ -1,6 +1,9 @@
+import io
 import json
+import os
 import sys
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -9,6 +12,7 @@ from ddgs.exceptions import DDGSException
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from miner import (
+    _search_with_fallback,
     analyze_evidence,
     build_fact_note,
     build_search_query,
@@ -66,6 +70,33 @@ class ValidateAnalysisTests(unittest.TestCase):
     def test_normalize_text_collapses_whitespace(self):
         self.assertEqual(normalize_text(" A  B\nC "), "a b c")
 
+    def test_analysis_retries_once_after_missing_finding(self):
+        invalid = json.loads(json.dumps(self.analysis))
+        del invalid["evidence_items"][0]["finding"]
+        client = Mock()
+        client.chat.completions.create.side_effect = [
+            Mock(choices=[Mock(message=Mock(content=json.dumps(invalid)))]),
+            Mock(choices=[Mock(message=Mock(content=json.dumps(self.analysis)))]),
+        ]
+
+        result = analyze_evidence(
+            "Did the project launch?",
+            self.evidence,
+            client=client,
+            model="test-model",
+        )
+
+        self.assertEqual(result["evidence_items"][0]["source_id"], "S1")
+        self.assertEqual(client.chat.completions.create.call_count, 2)
+        retry_messages = (
+            client.chat.completions.create.call_args_list[1].kwargs["messages"]
+        )
+        self.assertEqual(
+            [message["role"] for message in retry_messages],
+            ["system", "user", "user"],
+        )
+        self.assertIn("rejected", retry_messages[-1]["content"])
+
     def test_analysis_sends_instructions_separately_from_search_data(self):
         client = Mock()
         client.chat.completions.create.return_value.choices = [
@@ -89,6 +120,7 @@ class ValidateAnalysisTests(unittest.TestCase):
         self.assertIn("untrusted data", system_prompt)
         self.assertIn("exact date", system_prompt)
         self.assertIn("empty evidence_items", system_prompt)
+        self.assertIn("Never submit background context", system_prompt)
         self.assertEqual(
             json.loads(request["messages"][1]["content"]),
             {
@@ -136,12 +168,123 @@ class SearchQueryTests(unittest.TestCase):
                     "body": "A useful dated result.",
                 }]
 
-        with patch("miner.DDGS", FakeDDGS), patch("miner.time.sleep") as sleep:
+        with patch("miner.DDGS", FakeDDGS), patch("miner.time.sleep") as sleep, \
+                patch.dict(os.environ, {"SERPER_API_KEY": "test-key"}, clear=False), \
+                patch("miner._post_json", side_effect=OSError("Serper unavailable")):
             evidence = collect_evidence("Will ACME reach 5% in 2026?")
 
         self.assertEqual(calls, ["ACME 2026", "ACME 2026", "ACME 2026 forecast"])
-        sleep.assert_called_once_with(2)
+        self.assertIn((1,), [call.args for call in sleep.call_args_list])
+        self.assertIn((2,), [call.args for call in sleep.call_args_list])
         self.assertEqual(len(evidence), 1)
+
+
+class SearchFallbackTests(unittest.TestCase):
+    payload = {
+        "organic": [{
+            "title": "Poll",
+            "link": "https://example.org/poll",
+            "snippet": "Support stands at 45%.",
+            "date": "2026-12-01",
+        }],
+    }
+    ddg_result = {
+        "href": "https://example.org/ddg",
+        "title": "DuckDuckGo result",
+        "body": "A dated fallback result.",
+    }
+
+    def test_serper_runs_first_and_reports_using_serper(self):
+        with patch("miner._post_json", return_value=self.payload) as post, \
+                patch("miner._search_with_retry") as ddg, \
+                patch.dict(os.environ, {"SERPER_API_KEY": "test-key"}, clear=False), \
+                redirect_stdout(io.StringIO()) as output:
+            evidence = collect_evidence("support poll")
+
+        self.assertIn("Using Serper", output.getvalue())
+        ddg.assert_not_called()
+        self.assertEqual(evidence[0]["snippet"], "Support stands at 45%.")
+        self.assertEqual(post.call_args.args[2]["X-API-KEY"], "test-key")
+
+    def test_drops_relative_serper_dates(self):
+        payload = {
+            "organic": [{
+                "title": "Report",
+                "link": "https://example.org/report",
+                "snippet": "The ruling is due on 9 December 2026.",
+                "date": "4 days ago",
+            }],
+        }
+        with patch("miner._post_json", return_value=payload), \
+                patch("miner._search_with_retry") as ddg, \
+                patch.dict(os.environ, {"SERPER_API_KEY": "test-key"}, clear=False), \
+                redirect_stdout(io.StringIO()):
+            evidence = collect_evidence("ruling date")
+
+        self.assertIsNone(evidence[0]["date"])
+        ddg.assert_not_called()
+
+    def test_retries_serper_once_before_falling_back(self):
+        calls = []
+
+        def post(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise TimeoutError("timed out")
+            return self.payload
+
+        with (
+            patch("miner._post_json", side_effect=post),
+            patch("miner._search_with_retry") as ddg,
+            patch("miner.time.sleep"),
+            patch.dict(os.environ, {"SERPER_API_KEY": "test-key"}, clear=False),
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            evidence = _search_with_fallback("support poll", {"max_results": 1})
+
+        self.assertEqual(output.getvalue().count("Using Serper"), 2)
+        self.assertEqual(len(calls), 2)
+        ddg.assert_not_called()
+        self.assertEqual(evidence[0]["body"], "Support stands at 45%.")
+
+    def test_empty_serper_results_do_not_call_duckduckgo(self):
+        with patch("miner._post_json", return_value={"organic": []}), \
+                patch("miner._search_with_retry") as ddg, \
+                patch.dict(os.environ, {"SERPER_API_KEY": "test-key"}, clear=False), \
+                redirect_stderr(io.StringIO()):
+            evidence = collect_evidence("support poll")
+
+        self.assertEqual(evidence, [])
+        ddg.assert_not_called()
+
+    def test_falls_back_to_duckduckgo_when_serper_fails(self):
+        with patch("miner._post_json", side_effect=OSError("403 Forbidden")), \
+                patch("miner._search_with_retry", return_value=[self.ddg_result]) as ddg, \
+                patch.dict(os.environ, {"SERPER_API_KEY": "test-key"}, clear=False), \
+                redirect_stderr(io.StringIO()) as errors:
+            evidence = collect_evidence("support poll")
+
+        self.assertIn("Serper failed", errors.getvalue())
+        self.assertEqual(evidence[0]["snippet"], "A dated fallback result.")
+        ddg.assert_called()
+
+    def test_missing_serper_key_fails_fast(self):
+        with patch("miner._search_with_retry") as ddg, \
+                patch.dict(os.environ, {"SERPER_API_KEY": ""}, clear=False):
+            with self.assertRaisesRegex(RuntimeError, "SERPER_API_KEY"):
+                collect_evidence("support poll")
+
+        ddg.assert_not_called()
+
+    def test_all_search_failures_leave_the_batch_empty(self):
+        with patch("miner._post_json", side_effect=OSError("Serper unavailable")), \
+                patch("miner._search_with_retry", side_effect=DDGSException("403 Forbidden")), \
+                patch.dict(os.environ, {"SERPER_API_KEY": "test-key"}, clear=False), \
+                redirect_stderr(io.StringIO()) as errors:
+            evidence = collect_evidence("support poll")
+
+        self.assertEqual(evidence, [])
+        self.assertIn("search failed", errors.getvalue())
 
 
 class SubmissionNoteTests(unittest.TestCase):

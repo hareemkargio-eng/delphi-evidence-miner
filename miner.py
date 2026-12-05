@@ -19,9 +19,20 @@ from dotenv import load_dotenv
 from groq import Groq, GroqError
 
 
-DEFAULT_MODEL = "qwen/qwen3.8-27b"
+DEFAULT_MODEL = "openai/gpt-oss-120b"
 MAX_RESULTS_PER_SEARCH = 5
 SEARCH_RETRY_DELAYS = (2, 3)
+SEARCH_FALLBACK_TIMEOUT = 15
+
+
+class SearchConfigError(RuntimeError):
+    """Raised when search cannot run because its configuration is missing."""
+
+
+# Serper is the primary search API. DuckDuckGo is only a fallback.
+TIMELIMIT_RANGES = {
+    "serper": {"d": "qdr:d", "w": "qdr:w", "m": "qdr:m", "y": "qdr:y"},
+}
 PLACEHOLDER_GROQ_API_KEY = "add_your_groq_api_key_here"
 
 # Hosts that usually block the judge's single HTTP fetch or sit behind a login.
@@ -142,6 +153,93 @@ def _search_with_retry(query, search_options):
             if attempt == len(SEARCH_RETRY_DELAYS):
                 raise
             time.sleep(SEARCH_RETRY_DELAYS[attempt])
+
+
+def _post_json(url, payload, headers, timeout=SEARCH_FALLBACK_TIMEOUT):
+    request = Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", **headers},
+        method="POST",
+    )
+    context = ssl.create_default_context(cafile=certifi.where())
+    with urlopen(request, timeout=timeout, context=context) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+_RELATIVE_DATE = re.compile(
+    r"^\d+\s+(?:minute|hour|day|week|month|year)s?\s+ago$",
+    re.IGNORECASE,
+)
+
+
+def _serper_date(value):
+    """Keep absolute dates; drop relative labels that age badly in a note."""
+    text = str(value or "").strip()
+    if not text or _RELATIVE_DATE.match(text):
+        return None
+    return text
+
+
+def _search_serper(query, api_key, max_results, timelimit=None):
+    payload = {"q": query, "num": max_results}
+    freshness = TIMELIMIT_RANGES["serper"].get(str(timelimit or "").lower())
+    if freshness:
+        payload["tbs"] = freshness
+    response = _post_json(
+        "https://google.serper.dev/search",
+        payload,
+        {"X-API-KEY": api_key},
+    )
+    results = []
+    for item in response.get("organic") or []:
+        url = item.get("link")
+        results.append({
+            "title": item.get("title") or "",
+            "href": url or "",
+            "body": item.get("snippet") or "",
+            "date": _serper_date(item.get("date")),
+            "source": host_from_url(url or ""),
+        })
+    return results[:max_results]
+
+
+def _search_with_fallback(query, search_options):
+    """Search with Serper first, then DuckDuckGo if Serper fails."""
+    api_key = (os.getenv("SERPER_API_KEY") or "").strip()
+    if not api_key:
+        raise SearchConfigError(
+            "SERPER_API_KEY is not set in .env. Serper is now the primary "
+            "search engine; get a free key at https://serper.dev."
+        )
+    for attempt in range(2):
+        print("Using Serper", flush=True)
+        try:
+            results = _search_serper(
+                query,
+                api_key,
+                search_options.get("max_results", MAX_RESULTS_PER_SEARCH),
+                search_options.get("timelimit"),
+            )
+        except Exception as error:  # A broken primary must not kill the run.
+            if attempt == 0:
+                print(
+                    f"  Serper attempt failed ({error}); retrying once.",
+                    file=sys.stderr,
+                )
+                time.sleep(1)
+                continue
+            print(
+                f"  Serper failed ({error}); falling back to DuckDuckGo.",
+                file=sys.stderr,
+            )
+        else:
+            if results:
+                return results
+            print("  Serper returned no results.", file=sys.stderr)
+            return []
+        break
+    return _search_with_retry(query, search_options)
 
 
 def groq_api_key():
@@ -368,7 +466,14 @@ def collect_evidence(
         search_options["timelimit"] = timelimit
 
     for search_type, search_query in searches:
-        for result in _search_with_retry(search_query, search_options):
+        try:
+            search_results = _search_with_fallback(search_query, search_options)
+        except SearchConfigError:
+            raise
+        except Exception as error:  # One failed query must not kill the batch.
+            print(f"  search failed ({error})", file=sys.stderr)
+            continue
+        for result in search_results:
             url = result.get("href")
             title = result.get("title")
             snippet = result.get("body")
@@ -420,6 +525,12 @@ dates, URLs, or quotations. For each item, cite one source ID and copy a short,
 exact quote from that source's snippet. Classify the finding as "supporting",
 "contradicting", or "context".
 
+Never submit background context. Do not explain how a market, product,
+industry, or event works, and do not submit definitions or broad history.
+Only accept new, specific, recently changed data points, such as "Leipzig lost
+2-1 to Bayern" or "the poll shows 45% support". If an item only helps a reader
+understand the topic, omit it.
+
 If market_context is present, use its resolution_criteria and listed_at.
 Focus on surprising, obscure, recently changed, or region-locked information.
 Avoid generic news summaries, widely known historical facts, and vague
@@ -450,22 +561,43 @@ Return a JSON object with exactly these keys:
     if context:
         research_data["market_context"] = context
     research_data = json.dumps(research_data, ensure_ascii=False)
-    response = client.chat.completions.create(
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": research_data},
-        ],
-        model=model,
-        response_format={"type": "json_object"},
-    )
-    content = response.choices[0].message.content
-    if not content:
-        raise RuntimeError("Groq returned an empty analysis.")
-    try:
-        analysis = json.loads(content)
-    except json.JSONDecodeError as error:
-        raise RuntimeError("Groq returned invalid JSON.") from error
-    return validate_analysis(analysis, evidence)
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": research_data},
+    ]
+    for attempt in range(2):
+        response = client.chat.completions.create(
+            messages=messages,
+            model=model,
+            temperature=0,
+            response_format={"type": "json_object"},
+        )
+        content = response.choices[0].message.content
+        try:
+            if not content:
+                raise RuntimeError("Groq returned an empty analysis.")
+            try:
+                analysis = json.loads(content)
+            except json.JSONDecodeError as error:
+                raise RuntimeError("Groq returned invalid JSON.") from error
+            return validate_analysis(analysis, evidence)
+        except (RuntimeError, ValueError) as error:
+            if attempt == 1:
+                raise
+            print(
+                f"  Groq analysis rejected ({error}); retrying once.",
+                file=sys.stderr,
+            )
+            messages = messages + [{
+                "role": "user",
+                "content": (
+                    f"Your previous response was rejected: {error}. Return the "
+                    "complete JSON object again. Every evidence item must include "
+                    "a non-empty finding and evidence_quote copied exactly from "
+                    "that source's snippet. Omit any item that is incomplete."
+                ),
+            }]
+    raise RuntimeError("Groq analysis failed validation twice.")
 
 
 def validate_analysis(analysis, evidence):

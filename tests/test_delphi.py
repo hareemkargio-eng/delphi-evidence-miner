@@ -63,6 +63,24 @@ class SubmissionStoreTests(unittest.TestCase):
             )
         self.assertEqual(self.store.count_for_market("market-1"), 3)
 
+    def test_submitted_market_ids_excludes_duplicates_that_returned_slots(self):
+        self.store.record(
+            "market-1",
+            "Official report",
+            ["https://example.com/report"],
+            {"status": "ok"},
+            "key-1",
+        )
+        self.store.record(
+            "market-2",
+            "Duplicate report",
+            ["https://example.com/report"],
+            {"status": "rejected", "code": "duplicate"},
+            "key-2",
+            counts_toward_limit=False,
+        )
+        self.assertEqual(self.store.submitted_market_ids(), {"market-1"})
+
     def test_market_stance_lock_persists_and_rejects_the_opposite(self):
         self.assertIsNone(self.store.stance_for_market("market-1"))
         self.assertEqual(

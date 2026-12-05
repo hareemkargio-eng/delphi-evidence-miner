@@ -92,6 +92,7 @@ class EvidenceMinerHandler(BaseHTTPRequestHandler):
             self.send_json(200, {
                 "ok": True,
                 "groqConfigured": bool(groq_api_key()),
+                "serperConfigured": bool(os.getenv("SERPER_API_KEY")),
                 "delphiConfigured": bool(
                     os.getenv("DELPHI_API_ACCESS_KEY")
                     or os.getenv("DELPHI_API_KEY")
