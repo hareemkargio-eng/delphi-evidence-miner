@@ -2,7 +2,9 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+import agent
 from agent import (
     EXIT_DAILY_CAP,
     append_receipt_log,
@@ -108,12 +110,27 @@ class CandidateSubmissionTests(unittest.TestCase):
             ]
         }
 
-    def test_one_dated_fact_per_candidate_with_supporting_first(self):
+    def test_candidates_use_one_stance_per_market(self):
         candidates = candidate_submissions(self.pack(), 3)
-        self.assertEqual(len(candidates), 2)
+        self.assertEqual(len(candidates), 1)
         self.assertIn("stats.example", candidates[0]["links"][0])
         self.assertIn('Exact source text: "Annual inflation was 2.1 percent."', candidates[0]["note"])
-        self.assertEqual(candidates[1]["links"], ["https://example.org/later"])
+        self.assertEqual(candidates[0]["item"]["stance"], "supporting")
+
+    def test_candidates_follow_an_existing_market_stance(self):
+        candidates = candidate_submissions(
+            self.pack(),
+            3,
+            stance="contradicting",
+        )
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0]["links"], ["https://example.org/later"])
+
+    def test_unknown_market_stance_blocks_candidate_submissions(self):
+        self.assertEqual(
+            candidate_submissions(self.pack(), 3, stance="unknown"),
+            [],
+        )
 
     def test_respects_the_slot_limit(self):
         self.assertEqual(len(candidate_submissions(self.pack(), 1)), 1)
@@ -149,10 +166,10 @@ class PotAndQueryTests(unittest.TestCase):
             "https://yna.co.kr/duplicate",
         ]
         queries = research_queries(market)
-        self.assertEqual(queries[0], market["question"])
-        self.assertIn(market["question"] + " site:yna.co.kr", queries)
+        self.assertEqual(queries[0], "sample market resolve")
+        self.assertIn("sample market resolve site:yna.co.kr", queries)
         self.assertIn(
-            market["question"] + " site:koreajoongangdaily.joins.com",
+            "sample market resolve site:koreajoongangdaily.joins.com",
             queries,
         )
         self.assertEqual(len(queries), 3)
@@ -292,6 +309,18 @@ class PersistentFactTests(unittest.TestCase):
         self.assertEqual(rows[0]["market"], "0xabc")
         self.assertEqual(rows[0]["markets"][0]["bounty"], "5000000")
         self.assertEqual(rows[0]["markets"][0]["settlement_up_to"], "7000000")
+
+
+class AutoSubmitDefaultTests(unittest.TestCase):
+    def test_plain_invocation_submits_without_a_flag(self):
+        with patch("agent.run_once", return_value=0) as run_once:
+            self.assertEqual(agent.main([]), 0)
+        self.assertTrue(run_once.call_args.args[0].submit)
+
+    def test_dry_run_disables_submission(self):
+        with patch("agent.run_once", return_value=0) as run_once:
+            self.assertEqual(agent.main(["--dry-run"]), 0)
+        self.assertFalse(run_once.call_args.args[0].submit)
 
 
 class WatchTests(unittest.TestCase):

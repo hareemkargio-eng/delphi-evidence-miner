@@ -67,8 +67,8 @@ dashboards. `agent.py` is the unattended loop that satisfies the competition's
 "no manual submissions" rule:
 
 ```powershell
-py agent.py                 # dry run: prints the markets and evidence it would send
-py agent.py --submit        # researches and sends evidence within the API limits
+py agent.py                 # autonomous: researches and submits within API limits
+py agent.py --dry-run       # preview the markets and evidence without sending
 ```
 
 Options: `--max-submissions 10` (the prize minimum, default), `--max-markets 5`,
@@ -76,13 +76,14 @@ Options: `--max-submissions 10` (the prize minimum, default), `--max-markets 5`,
 `--min-pot` (skip markets with a small remaining judgement pot).
 Market questions are converted to topic keywords before searching; exact
 thresholds and resolution-day phrasing are excluded so searches can find
-forecasts and pre-event context. The agent remains a dry run unless
-`--submit` is explicitly supplied.
+forecasts and pre-event context. Submission is the default because the
+competition requires it to be autonomous; use `--dry-run` when you want to
+inspect a plan before sending.
 
 Run it continuously while the competition is open:
 
 ```powershell
-py agent.py --submit --watch --interval-minutes 30
+py agent.py --watch --interval-minutes 30
 ```
 
 Use `--max-cycles N` for a bounded run. Each cycle reloads the API limits and
@@ -104,6 +105,10 @@ are also appended to `receipts.jsonl`, and the queued response in
 `.delphi.db` is replaced with the final one. Each market/fact hash is stored
 in `.delphi.db` before the next cycle, so a restart or later watch cycle skips
 an already-submitted fact even if the note wording changes slightly.
+The agent selects one evidence stance per market and persists that stance in
+`.delphi.db`; later runs skip evidence that would argue the other side. Markets
+with older local submissions whose stance was not recorded are skipped
+conservatively.
 
 Once `receipts.jsonl` has judged outcomes, the receipt-driven source scorer
 groups them by source host and ranks future results before the Groq analysis.
@@ -121,6 +126,8 @@ one bad day does not eliminate an otherwise useful source. Use
   authoritative.
 - Duplicate rejections return their slot; they are stored locally with
   `counts_toward_limit=0` and do not consume the per-market budget.
+- The agent locks to one evidence stance per market across runs; it does not
+  submit both supporting and contradicting evidence for the same market.
 - Evidence must be **dated**, include the **exact quote**, and name the source
   URL. Notes built by the agent and both dashboards do this. Blocked hosts such
   as X, Reddit, and major paywalls trigger a warning because the judge makes

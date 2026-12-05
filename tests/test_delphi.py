@@ -63,6 +63,49 @@ class SubmissionStoreTests(unittest.TestCase):
             )
         self.assertEqual(self.store.count_for_market("market-1"), 3)
 
+    def test_market_stance_lock_persists_and_rejects_the_opposite(self):
+        self.assertIsNone(self.store.stance_for_market("market-1"))
+        self.assertEqual(
+            self.store.lock_market_stance("market-1", "supporting"),
+            "supporting",
+        )
+        self.assertEqual(
+            self.store.lock_market_stance("market-1", "contradicting"),
+            "supporting",
+        )
+        reopened = SubmissionStore(self.store.database)
+        self.assertEqual(
+            reopened.stance_for_market("market-1"),
+            "supporting",
+        )
+
+    def test_legacy_submissions_without_a_stance_are_marked_unknown(self):
+        self.store.record(
+            "market-1",
+            "A previously submitted fact.",
+            ["https://example.com/report"],
+            {"status": "judged"},
+            "legacy-key",
+        )
+        self.assertEqual(
+            self.store.stance_for_market("market-1"),
+            "unknown",
+        )
+
+    def test_stance_is_recorded_with_submission(self):
+        self.store.record(
+            "market-1",
+            "A dated supporting fact.",
+            ["https://example.com/report"],
+            {"status": "queued"},
+            "key-1",
+            stance="supporting",
+        )
+        self.assertEqual(
+            self.store.stance_for_market("market-1"),
+            "supporting",
+        )
+
     def test_duplicate_does_not_consume_a_local_slot(self):
         self.store.record(
             "market-1",

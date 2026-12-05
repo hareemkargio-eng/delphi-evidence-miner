@@ -2,13 +2,17 @@ import json
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+
+from ddgs.exceptions import DDGSException
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from miner import (
     analyze_evidence,
     build_fact_note,
+    build_search_query,
+    collect_evidence,
     is_judge_fetchable,
     normalize_text,
     note_has_date,
@@ -81,7 +85,10 @@ class ValidateAnalysisTests(unittest.TestCase):
             [message["role"] for message in request["messages"]],
             ["system", "user"],
         )
-        self.assertIn("untrusted data", request["messages"][0]["content"])
+        system_prompt = request["messages"][0]["content"]
+        self.assertIn("untrusted data", system_prompt)
+        self.assertIn("exact date", system_prompt)
+        self.assertIn("empty evidence_items", system_prompt)
         self.assertEqual(
             json.loads(request["messages"][1]["content"]),
             {
@@ -89,6 +96,52 @@ class ValidateAnalysisTests(unittest.TestCase):
                 "search_results": self.evidence,
             },
         )
+
+
+class SearchQueryTests(unittest.TestCase):
+    def test_strips_prediction_framing_thresholds_and_resolution_date(self):
+        query = build_search_query(
+            "Will China's NBS November 2026 PPI be up 6.0%+ YoY "
+            "in the Dec 9 release?"
+        )
+        self.assertEqual(query, "China NBS November 2026 PPI YoY")
+
+    def test_preserves_entity_names_with_digits_and_site_filters(self):
+        query = build_search_query(
+            "Will McLaren beat Red Bull in the 2026 F1 constructors "
+            "championship? site:formula1.com"
+        )
+        self.assertEqual(
+            query,
+            "McLaren Red Bull 2026 F1 constructors championship site:formula1.com",
+        )
+
+    def test_retries_temporary_search_failures_with_backoff(self):
+        calls = []
+
+        class FakeDDGS:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def text(self, query, **options):
+                calls.append(query)
+                if len(calls) == 1:
+                    raise DDGSException("temporary DNS failure")
+                return [{
+                    "href": "https://example.org/report",
+                    "title": "Report",
+                    "body": "A useful dated result.",
+                }]
+
+        with patch("miner.DDGS", FakeDDGS), patch("miner.time.sleep") as sleep:
+            evidence = collect_evidence("Will ACME reach 5% in 2026?")
+
+        self.assertEqual(calls, ["ACME 2026", "ACME 2026", "ACME 2026 forecast"])
+        sleep.assert_called_once_with(2)
+        self.assertEqual(len(evidence), 1)
 
 
 class SubmissionNoteTests(unittest.TestCase):

@@ -1,6 +1,14 @@
 .env
+.env.*
+!.env.example
 __pycache__/
 .pytest_cache/
+.venv/
+venv/
 evidence.json
-.delphi.db
+*.db
 receipts.jsonl
+.streamlit/secrets.toml
+*.code-workspace
+*.log
+.streamlit/secrets.toml

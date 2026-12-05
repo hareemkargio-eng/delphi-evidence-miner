@@ -479,6 +479,7 @@ class SubmissionStore:
                     note TEXT NOT NULL,
                     fact_key TEXT NOT NULL,
                     evidence_key TEXT NOT NULL DEFAULT '',
+                    stance TEXT NOT NULL DEFAULT '',
                     links TEXT NOT NULL,
                     response_json TEXT,
                     created_at TEXT NOT NULL,
@@ -500,6 +501,20 @@ class SubmissionStore:
                     "ALTER TABLE submissions ADD COLUMN evidence_key "
                     "TEXT NOT NULL DEFAULT ''"
                 )
+            if "stance" not in columns:
+                connection.execute(
+                    "ALTER TABLE submissions ADD COLUMN stance "
+                    "TEXT NOT NULL DEFAULT ''"
+                )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS market_stances (
+                    market_id TEXT PRIMARY KEY,
+                    stance TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
 
     def count_for_market(self, market_id):
         with closing(self._connect()) as connection:
@@ -527,6 +542,56 @@ class SubmissionStore:
                 return True
         return False
 
+    def stance_for_market(self, market_id):
+        market_id = str(market_id)
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                "SELECT stance FROM market_stances WHERE market_id = ?",
+                (market_id,),
+            ).fetchone()
+            if row:
+                return row[0]
+            rows = connection.execute(
+                "SELECT stance FROM submissions "
+                "WHERE market_id = ? AND counts_toward_limit = 1",
+                (market_id,),
+            ).fetchall()
+
+        if not rows:
+            return None
+        stances = {str(row[0] or "").strip().casefold() for row in rows}
+        if len(stances) != 1 or "" in stances:
+            return "unknown"
+        return next(iter(stances))
+
+    def lock_market_stance(self, market_id, stance):
+        allowed_stances = {"supporting", "contradicting", "context"}
+        stance = str(stance or "").strip().casefold()
+        if stance not in allowed_stances:
+            raise ValueError(f"Invalid market stance: {stance!r}")
+
+        market_id = str(market_id)
+        previous = self.stance_for_market(market_id)
+        if previous == "unknown":
+            return previous
+        if previous and previous != stance:
+            return previous
+
+        with closing(self._connect()) as connection, connection:
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO market_stances
+                (market_id, stance, created_at)
+                VALUES (?, ?, ?)
+                """,
+                (market_id, stance, datetime.now(timezone.utc).isoformat()),
+            )
+            row = connection.execute(
+                "SELECT stance FROM market_stances WHERE market_id = ?",
+                (market_id,),
+            ).fetchone()
+        return row[0]
+
     def record(
         self,
         market_id,
@@ -536,14 +601,15 @@ class SubmissionStore:
         idempotency_key,
         counts_toward_limit=True,
         evidence_key="",
+        stance="",
     ):
         with closing(self._connect()) as connection, connection:
             connection.execute(
                 """
                 INSERT OR IGNORE INTO submissions
-                (idempotency_key, market_id, note, fact_key, evidence_key, links,
-                 response_json, created_at, counts_toward_limit)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (idempotency_key, market_id, note, fact_key, evidence_key, stance,
+                 links, response_json, created_at, counts_toward_limit)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     idempotency_key,
@@ -551,6 +617,7 @@ class SubmissionStore:
                     note,
                     normalize_fact(note),
                     str(evidence_key),
+                    str(stance or ""),
                     json.dumps(links),
                     json.dumps(response),
                     datetime.now(timezone.utc).isoformat(),
